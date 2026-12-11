@@ -1,0 +1,224 @@
+# FreeCoder router config.
+#
+# TOML, not YAML, so it parses with stdlib `tomllib` (Python 3.11+) - no dependency.
+#
+# LANES BELOW WERE BUILT FROM LIVE CATALOGS on 2026-08-19, not from documentation.
+# The first draft of this file was wrong within days: it listed Groq's
+# qwen3-32b / llama-4-scout / llama-3.3-70b (all withdrawn) and Cerebras'
+# zai-glm-4.7 (withdrawn). Free catalogs churn hard.
+#
+# Re-validate any time a lane starts failing:
+#     python -m freerouter.probe
+
+[limits_note]
+# Limits are the FREE tier as measured Aug 2026. tpm is usually the binding
+# constraint, not rpd - most guides get this backwards.
+
+# ---------------------------------------------------------------- providers
+
+[providers.groq]
+base_url = "https://api.groq.com/openai/v1"
+env = "GROQ_API_KEY"
+catalog = "https://api.groq.com/openai/v1/models"
+rpm = 30
+rpd = 14400
+tpm = 6000          # the real ceiling on Groq
+tpd = 0             # 0 = no documented cap
+
+[providers.cerebras]
+base_url = "https://api.cerebras.ai/v1"
+env = "CEREBRAS_API_KEY"
+catalog = "https://api.cerebras.ai/v1/models"
+# NOT IN ANY LANE. /v1/models lists fine, but /v1/chat/completions returns
+# HTTP 402 "Payment required" on this account - the advertised 1M tokens/day
+# free tier is not actually available here. Kept configured so `probe` still
+# reports it, in case that changes.
+rpm = 5
+rpd = 0
+tpm = 30000
+tpd = 1000000
+
+[providers.mistral]
+base_url = "https://api.mistral.ai/v1"
+env = "MISTRAL_API_KEY"
+catalog = "https://api.mistral.ai/v1/models"
+rpm = 60
+rpd = 0
+tpm = 50000
+tpd = 33000000      # ~1B/month amortised - by far the deepest free pool here
+
+[providers.github]
+base_url = "https://models.github.ai/inference"
+env = "GITHUB_TOKEN"
+catalog = "https://models.github.ai/catalog/models"
+# RETIRED - NOT IN ANY LANE. Both the catalog and inference endpoints return
+# HTTP 410 "github_models_retirement_brownout". The token is valid (api.github.com
+# accepts it); the service itself is being shut down. Kept only so probe reports it.
+rpm = 15
+rpd = 150
+tpm = 0
+tpd = 0
+
+[providers.googleai]
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+env = "GEMINI_API_KEY"
+catalog = "https://generativelanguage.googleapis.com/v1beta/models"
+# Free API key = FLASH ONLY. gemini-pro-latest and gemini-3.1-pro-preview both
+# return 429 "exceeded your current quota" - free keys get zero Pro allowance.
+# The only free route to Gemini Pro is the `gemini` CLI's OAuth login.
+rpm = 15
+rpd = 250
+tpm = 0
+tpd = 0
+
+[providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+env = "OPENROUTER_API_KEY"
+catalog = "https://openrouter.ai/api/v1/models"
+rpm = 20
+rpd = 50            # strictly-$0 cap. Emergency reserve only.
+tpm = 0
+tpd = 0
+
+# -------------------------------------------------------------------- lanes
+# Ordered fallback chains. The router walks each list top-down and takes the
+# first entry whose provider still has quota headroom.
+
+# ~80% of agent traffic: read a file, apply a patch, read stderr.
+# These turns do not need a frontier model. This is what makes $0 viable.
+[[lanes.fast]]
+provider = "groq"
+model = "openai/gpt-oss-20b"    # clean output, ~625ms - the right default
+# reasoning_effort=low measured 117 -> 35 output tokens and 741 -> 474ms on this
+# model. Groq's 6K TPM is the binding limit, so cutting output tokens ~70%
+# directly multiplies how many turns the fast lane gets.
+params = { reasoning_effort = "low" }
+[[lanes.fast]]
+provider = "mistral"
+model = "ministral-8b-latest"
+[[lanes.fast]]
+provider = "googleai"
+model = "gemini-flash-lite-latest"   # 1.2s, ~42 tok/turn - very economical
+[[lanes.fast]]
+provider = "groq"
+model = "openai/gpt-oss-120b"
+params = { reasoning_effort = "low" }
+[[lanes.fast]]
+provider = "groq"
+model = "qwen/qwen3.6-27b"      # last: leaks <think>, which the router strips
+
+# Planning, debugging, architecture. Spend the scarce good quota here.
+# Mistral leads because its free pool (~1B tok/month) is the deepest available.
+[[lanes.smart]]
+provider = "mistral"
+model = "mistral-large-latest"
+[[lanes.smart]]
+provider = "mistral"
+model = "zai-glm-5-2"           # GLM 5.2 - strong code reasoning
+[[lanes.smart]]
+provider = "googleai"
+model = "gemini-3.7-flash"      # strong, but ~410 tok/turn of thinking - not cheap
+[[lanes.smart]]
+provider = "groq"
+model = "openai/gpt-oss-120b"
+[[lanes.smart]]
+provider = "mistral"
+model = "magistral-small-latest"
+
+# Patch / diff generation. Devstral and codestral are purpose-built for this.
+[[lanes.code]]
+provider = "mistral"
+model = "devstral-medium-latest"
+[[lanes.code]]
+provider = "mistral"
+model = "mistral-code-agent-latest"
+[[lanes.code]]
+provider = "mistral"
+model = "codestral-latest"
+[[lanes.code]]
+provider = "mistral"
+model = "devstral-latest"
+[[lanes.code]]
+provider = "groq"
+model = "qwen/qwen3.6-27b"
+[[lanes.code]]
+provider = "googleai"
+model = "gemini-3.5-flash"
+
+
+# ============================================================================
+# MAX TIER
+# ----------------------------------------------------------------------------
+# Per-lane ceilings and behaviour. "Maximum high output" means these are set to
+# each provider's real limit rather than a conservative default.
+# ============================================================================
+
+[tier]
+name = "max"
+concurrency = 2              # matched to this machine's 2 cores
+reserve_slots = 1            # always kept free for interactive work
+interactive_always_first = true
+
+[tier.max_tokens]
+pro   = 8192
+smart = 8192
+code  = 8192
+work  = 8192
+fast  = 4096
+chat  = 4096
+
+# ---------------------------------------------------------------------- lanes
+# PRO - the strongest models reachable on free tiers.
+#
+# HONEST LIMIT: this is not Opus/GPT-5/Gemini-Pro class. Those have no free
+# route - Gemini Pro returns 429 with zero quota on a free key, and the Gemini
+# CLI free tier was discontinued. `pro` means "the best available at $0", which
+# is mistral-large and GLM 5.2. Good models. Not frontier.
+[[lanes.pro]]
+provider = "mistral"
+model = "mistral-large-latest"
+[[lanes.pro]]
+provider = "mistral"
+model = "zai-glm-5-2"
+[[lanes.pro]]
+provider = "mistral"
+model = "magistral-small-latest"
+[[lanes.pro]]
+provider = "groq"
+model = "openai/gpt-oss-120b"
+[[lanes.pro]]
+provider = "googleai"
+model = "gemini-3.7-flash"
+
+# WORK - non-coding tasks: writing, summarising, analysis, planning.
+# Separated from `code` so a long writing job cannot drain the quota the coding
+# agent depends on.
+[[lanes.work]]
+provider = "mistral"
+model = "mistral-large-latest"
+[[lanes.work]]
+provider = "googleai"
+model = "gemini-3.7-flash"
+[[lanes.work]]
+provider = "mistral"
+model = "mistral-medium-latest"
+[[lanes.work]]
+provider = "groq"
+model = "openai/gpt-oss-120b"
+
+# CHAT - deliberately cheap so ordinary conversation never eats the good quota.
+# Groq's 14,400 requests/day is what makes "unlimited" close to true here.
+[[lanes.chat]]
+provider = "groq"
+model = "openai/gpt-oss-20b"
+params = { reasoning_effort = "low" }
+[[lanes.chat]]
+provider = "mistral"
+model = "ministral-8b-latest"
+[[lanes.chat]]
+provider = "googleai"
+model = "gemini-flash-lite-latest"
+[[lanes.chat]]
+provider = "groq"
+model = "openai/gpt-oss-120b"
+params = { reasoning_effort = "low" }
